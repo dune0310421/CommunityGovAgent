@@ -1,4 +1,4 @@
-"""模板使用、完整性与正文冲突的模型评估。模型复核程序的文本结论，程序保留封闭规则。"""
+"""模板使用、完整性与正文冲突的模型评估。模型复核必填文本，并判断下拉框和必选复选框。"""
 
 import json
 import re
@@ -65,8 +65,63 @@ def _template_by_name(templates: list[dict[str, Any]], name: str) -> dict[str, A
     return next((item for item in templates if item.get("name") == name), None)
 
 
+def _option_labels(field: dict[str, Any]) -> tuple[list[str], list[str]]:
+    """候选项原文，以及其中标记为必选的项。"""
+    options, required = [], []
+    for option in field.get("attributes", {}).get("options") or []:
+        if isinstance(option, str):
+            label, is_required = option, False
+        elif isinstance(option, dict):
+            label, is_required = option.get("label") or "", bool(option.get("required"))
+        else:
+            continue
+        label = str(label).strip()
+        if not label:
+            continue
+        options.append(label)
+        if is_required:
+            required.append(label)
+    return options, required
+
+
+def _described_field(field: dict[str, Any]) -> dict[str, Any]:
+    """给模型的字段说明。下拉框和复选框带上候选项原文。"""
+    attributes = field.get("attributes") or {}
+    described = {
+        "label": attributes.get("label", "").strip(),
+        "description": attributes.get("description") or "",
+        "required": bool(field.get("validations", {}).get("required")),
+        "type": field.get("type"),
+    }
+    if field.get("type") in {"dropdown", "checkboxes"}:
+        options, required_options = _option_labels(field)
+        described["options"] = options
+        described["required_options"] = required_options
+    return described
+
+
+def closed_fields(template: dict[str, Any]) -> list[dict[str, Any]]:
+    """交给模型判断的下拉框和复选框。只含必填下拉框和带必选项的复选框。"""
+    items = []
+    for field in _fields(template):
+        if field["type"] not in {"dropdown", "checkboxes"}:
+            continue
+        options, required_options = _option_labels(field)
+        if not field.get("validations", {}).get("required") and not required_options:
+            continue
+        attributes = field["attributes"]
+        items.append({
+            "label": attributes["label"].strip(),
+            "type": field["type"],
+            "description": attributes.get("description") or "",
+            "options": options,
+            "required_options": required_options,
+        })
+    return items
+
+
 def text_fields(template: dict[str, Any], check: dict[str, Any]) -> list[dict[str, Any]]:
-    """必填文本字段及程序结论。下拉框和复选框留给结构检查，不交给模型改判。"""
+    """必填文本字段及程序结论。下拉框和复选框由模型单独判断。"""
     reasons = {item["field"]: item["reason"] for item in check.get("problems") or []}
     items = []
     for field in _fields(template):
@@ -95,11 +150,15 @@ def pending_fields(template: dict[str, Any], check: dict[str, Any]) -> list[dict
     return [item for item in text_fields(template, check) if item["program"] != "filled"]
 
 
-def structure_problems(check: dict[str, Any]) -> list[dict[str, str]]:
-    """只保留会单独造成失败的结构问题：非法选项和未勾选的必选项。"""
-    return [{"field": item["field"], "message": item["message"]}
-            for item in check.get("problems") or []
-            if item.get("reason") in {"invalid_option", "unchecked_required"}]
+def _closed_gaps(template: dict[str, Any], fields: list[dict[str, Any]]) -> list[dict[str, str]]:
+    """下拉框和必选复选框只采用模型结论。模型判定已选中或已勾选则通过，未提及也不再沿用程序的精确比对。"""
+    gaps = []
+    for item in closed_fields(template):
+        found = _review_of(item["label"], fields)
+        if found is None or found["status"] == "answered":
+            continue
+        gaps.append({"field": item["label"], "message": found.get("ask") or item["description"] or "请按模板候选项填写"})
+    return gaps
 
 
 def _plain(value: Any, limit: int) -> str | None:
@@ -556,7 +615,7 @@ def decide_review(
     if template is None:
         return {"fallback": "program"}
     gaps = _content_gaps(template, check, cleaned["fields"])
-    structural = [] if suggest else structure_problems(check)
+    structural = [] if suggest else _closed_gaps(template, cleaned["fields"])
     conflicts = cleaned["conflicts"]
     assessment.update({"fields": cleaned["fields"], "conflicts": conflicts, "content_gaps": gaps,
                        "structure": structural})
@@ -594,11 +653,7 @@ def review_payload(title: str, body: str, templates: list[dict[str, Any]], progr
             "name": template["name"],
             "description": template.get("description") or "",
             "title": template.get("title") or "",
-            "fields": [{"label": field["attributes"]["label"].strip(),
-                        "description": field["attributes"].get("description") or "",
-                        "required": bool(field.get("validations", {}).get("required")),
-                        "type": field["type"]}
-                       for field in _fields(template)],
+            "fields": [_described_field(field) for field in _fields(template)],
             "text_fields": text_fields(template, _check_for(program, template["name"])),
         })
     return {
@@ -607,6 +662,7 @@ def review_payload(title: str, body: str, templates: list[dict[str, Any]], progr
         "current_template": current,
         "program_status": program.get("status"),
         "text_fields": reviewed,
+        "closed_fields": closed_fields(selected) if selected is not None else [],
         "pending_fields": [item for item in reviewed if item["program"] != "filled"],
         "templates": described,
     }

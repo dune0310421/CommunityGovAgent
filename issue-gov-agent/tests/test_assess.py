@@ -105,17 +105,39 @@ class DecideReviewTests(unittest.TestCase):
         self.assertIn("请写明期望行为", text)
         self.assertNotIn("缺少此必填章节", text)
 
-    def test_invalid_option_remains_a_structure_failure(self):
+    def test_model_accepts_a_closed_field_the_program_rejected(self):
+        """程序按精确文本判非法选项时，模型判定已经选中则通过。"""
         decision = assess.decide_review(program("partial_match", [
+            {"field": "影响版本", "reason": "invalid_option", "message": "请从模板候选项中选择"},
+        ]), [TEMPLATE], {
+            "template_fit": "correct", "template": "缺陷反馈", "reason": "当前模板适用",
+            "fields": [{"field": "影响版本", "status": "answered", "evidence": ["S2"], "ask": None}],
+            "conflicts": [],
+        }, SEGMENTS)
+        self.assertEqual(decision["status"], "pass")
+        self.assertEqual(decision["label_verdict"], "passed")
+
+    def test_model_rejects_a_closed_field(self):
+        """模型判定下拉框没有选中候选项时，记入选项。程序的精确比对不再单独造成失败。"""
+        rejected = assess.decide_review(program("partial_match", [
+            {"field": "影响版本", "reason": "invalid_option", "message": "请从模板候选项中选择"},
+        ]), [TEMPLATE], {
+            "template_fit": "correct", "template": "缺陷反馈", "reason": "当前模板适用",
+            "fields": [{"field": "影响版本", "status": "absent", "evidence": [], "ask": "请从候选项中选择一项"}],
+            "conflicts": [],
+        }, SEGMENTS)
+        text = comment.format_decision(rejected, templates=[TEMPLATE])
+        self.assertIn("#### 选项\n", text)
+        self.assertIn("请从候选项中选择一项", text)
+        self.assertEqual(rejected["label_verdict"], "failed")
+        omitted = assess.decide_review(program("partial_match", [
             {"field": "影响版本", "reason": "invalid_option", "message": "请从模板候选项中选择"},
         ]), [TEMPLATE], {
             "template_fit": "correct", "template": "缺陷反馈", "reason": "当前模板适用",
             "fields": [], "conflicts": [],
         }, SEGMENTS)
-        text = comment.format_decision(decision, templates=[TEMPLATE])
-        self.assertIn("#### 选项\n", text)
-        self.assertIn("**影响版本**", text)
-        self.assertEqual(decision["label_verdict"], "failed")
+        self.assertEqual(omitted["status"], "pass")
+        self.assertEqual(omitted["label_verdict"], "passed")
 
     def test_model_can_reject_text_the_program_already_accepted(self):
         decision = assess.decide_review(program("pass", []), [TEMPLATE], {
