@@ -210,7 +210,7 @@ def format_decision(decision: dict[str, Any], *, templates: list[dict] | tuple[d
         text = render_comment_template(
             "review_template", reason=reason,
             name=_escape_comment_text(parts.get("template") or ""), template=block)
-        # 能走到请改用，说明建议模板仍有缺项或冲突。下拉框和必选框没填，也是换模板后要补的内容，并进「待补充内容」。
+        # 能走到请改用，说明建议模板仍有缺项或冲突。缺项并进「待补充内容」，标题不另写模板名。
         missing = list(parts.get("content") or []) + list(parts.get("structure") or [])
         extra = _review_sections(missing, parts.get("conflicts") or [])
         return text if not extra else f"{text}\n\n{extra}"
