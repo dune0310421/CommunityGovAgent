@@ -176,15 +176,9 @@ def format_compliance_check(result: dict[str, Any], *,
     raise ProcessingError("规范性检查未返回需要贡献者修改的有效结果")
 
 
-def _review_sections(content: list[dict[str, str]], conflicts: list[dict[str, str]],
-                     structural: list[dict[str, str]] | None = None) -> str:
-    """把缺项、冲突和封闭结构问题收成评论小节。没有内容时返回空字符串。"""
+def _review_sections(content: list[dict[str, str]], conflicts: list[dict[str, str]]) -> str:
+    """把缺项和冲突收成评论小节。下拉框和必选框的缺项已并入 content。没有内容时返回空字符串。"""
     blocks = []
-    if structural:
-        lines = "\n".join(
-            f"- **{_escape_comment_text(item['field'])}**：{_escape_comment_text(item['message'])}"
-            for item in structural)
-        blocks.append(f"#### 选项\n\n{lines}")
     if content:
         lines = "\n".join(
             f"- **{_escape_comment_text(item['field'])}**：{_escape_comment_text(item['message'])}"
@@ -216,8 +210,9 @@ def format_decision(decision: dict[str, Any], *, templates: list[dict] | tuple[d
         text = render_comment_template(
             "review_template", reason=reason,
             name=_escape_comment_text(parts.get("template") or ""), template=block)
-        # 模板折叠块里已经有下拉框和必选框。再单列「选项」会像在改一份还不存在的表单，也会带上模型猜的候选项。
-        extra = _review_sections(parts.get("content") or [], parts.get("conflicts") or [])
+        # 能走到请改用，说明建议模板仍有缺项或冲突。下拉框和必选框没填，也是换模板后要补的内容，并进「待补充内容」。
+        missing = list(parts.get("content") or []) + list(parts.get("structure") or [])
+        extra = _review_sections(missing, parts.get("conflicts") or [])
         return text if not extra else f"{text}\n\n{extra}"
     if kind == "insufficient":
         blocks = ["\n".join(_format_template(item, show_name=True)) for item in templates]
@@ -237,7 +232,8 @@ def format_decision(decision: dict[str, Any], *, templates: list[dict] | tuple[d
     structural = parts.get("structure") or []
     content = parts.get("content") or []
     conflicts = parts.get("conflicts") or []
-    sections = _review_sections(content, conflicts, structural)
+    # 与请改用相同：没选的下拉框、没勾的必选框也是还要补的内容。
+    sections = _review_sections(list(content) + list(structural), conflicts)
     name = _escape_comment_text(parts.get("template") or "")
     total = len(structural) + len(content) + len(conflicts)
     spot = "此处需要修改。" if total == 1 else "以下几处需要修改。"

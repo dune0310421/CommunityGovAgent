@@ -118,7 +118,7 @@ class DecideReviewTests(unittest.TestCase):
         self.assertEqual(decision["label_verdict"], "passed")
 
     def test_model_rejects_a_closed_field(self):
-        """模型判定下拉框没有选中候选项时，记入选项。程序的精确比对不再单独造成失败。"""
+        """模型判定下拉框没有选中时，并入待补充内容。程序的精确比对不再单独造成失败。"""
         rejected = assess.decide_review(program("partial_match", [
             {"field": "影响版本", "reason": "invalid_option", "message": "请从模板候选项中选择"},
         ]), [TEMPLATE], {
@@ -127,8 +127,10 @@ class DecideReviewTests(unittest.TestCase):
             "conflicts": [],
         }, SEGMENTS)
         text = comment.format_decision(rejected, templates=[TEMPLATE])
-        self.assertIn("#### 选项\n", text)
+        self.assertIn("当前使用模板为 **缺陷反馈**", text)
+        self.assertIn("#### 待补充内容", text)
         self.assertIn("请从候选项中选择一项", text)
+        self.assertNotIn("#### 选项", text)
         self.assertEqual(rejected["label_verdict"], "failed")
         omitted = assess.decide_review(program("partial_match", [
             {"field": "影响版本", "reason": "invalid_option", "message": "请从模板候选项中选择"},
@@ -226,9 +228,11 @@ class DecideReviewTests(unittest.TestCase):
         self.assertEqual(decision["label_verdict"], "failed")
         text = comment.format_decision(decision, templates=[TEMPLATE, other])
         self.assertIn("请改用模板 **功能需求**", text)
+        self.assertIn("并按下方提示补齐缺失项", text)
+        self.assertIn("#### 待补充内容", text)
         self.assertIn("请写明期望行为", text)
+        self.assertIn("请从候选项中选择一项", text)
         self.assertNotIn("#### 选项", text)
-        self.assertNotIn("请从候选项中选择一项", text)
         self.assertNotIn("当前使用模板为", text)
 
     def test_conflict_fails_after_template_is_accepted(self):
@@ -335,7 +339,7 @@ class DecideReviewTests(unittest.TestCase):
         self.assertEqual(decision["comment_kind"], "pass")
 
     def test_unmatched_issue_names_gaps_when_asking_to_switch(self):
-        """没有当前模板、只缺下拉框时仍请改用，但不单列选项。"""
+        """没有当前模板、建议改用且仍缺项时，请改用并点名缺失选项。"""
         decision = assess.decide_review(program("no_match", [], matched=[]), [TEMPLATE], {
             "template_fit": "wrong", "template": "缺陷反馈", "reason": "应按缺陷反馈填写",
             "fields": [{"field": "预期结果", "status": "answered", "evidence": ["S2"]},
@@ -346,9 +350,11 @@ class DecideReviewTests(unittest.TestCase):
         self.assertEqual(decision["recommendation_status"], "recommended")
         text = comment.format_decision(decision, templates=[TEMPLATE])
         self.assertIn("请改用模板 **缺陷反馈**", text)
+        self.assertIn("并按下方提示补齐缺失项", text)
+        self.assertIn("#### 待补充内容", text)
         self.assertIn("影响版本", text)
+        self.assertIn("请从候选项中选择一项", text)
         self.assertNotIn("#### 选项", text)
-        self.assertNotIn("请从候选项中选择一项", text)
         self.assertNotIn("当前使用模板为", text)
 
     def test_model_confirms_the_template_when_the_program_did_not_match_it(self):
