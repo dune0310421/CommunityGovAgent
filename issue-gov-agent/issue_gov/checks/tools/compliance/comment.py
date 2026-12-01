@@ -216,7 +216,8 @@ def format_decision(decision: dict[str, Any], *, templates: list[dict] | tuple[d
         text = render_comment_template(
             "review_template", reason=reason,
             name=_escape_comment_text(parts.get("template") or ""), template=block)
-        extra = _review_sections(parts.get("content") or [], parts.get("conflicts") or [])
+        extra = _review_sections(
+            parts.get("content") or [], parts.get("conflicts") or [], parts.get("structure") or [])
         return text if not extra else f"{text}\n\n{extra}"
     if kind == "insufficient":
         blocks = ["\n".join(_format_template(item, show_name=True)) for item in templates]

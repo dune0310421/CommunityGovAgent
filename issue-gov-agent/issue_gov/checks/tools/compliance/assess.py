@@ -580,7 +580,7 @@ def decide_review(
     current = current_template(program)
     fit = cleaned["template_fit"]
     chosen = cleaned["template"]
-    # 模型确认用对时以模型指向的模板为准，程序没识别到或识别错了都由模型校准。
+    # correct 表示作者用对了模板。名字以模型所写为准，可以和程序参考不同，后续按这份显示、回答并保持。
     if fit == "correct" and chosen:
         current = chosen
     assessment = {"template_fit": fit, "template": chosen, "fallback": None}
@@ -615,16 +615,18 @@ def decide_review(
     if template is None:
         return {"fallback": "program"}
     gaps = _content_gaps(template, check, cleaned["fields"])
-    structural = [] if suggest else _closed_gaps(template, cleaned["fields"])
+    structural = _closed_gaps(template, cleaned["fields"])
     conflicts = cleaned["conflicts"]
     assessment.update({"fields": cleaned["fields"], "conflicts": conflicts, "content_gaps": gaps,
                        "structure": structural})
-    if suggest:
+    # correct：作者用对了这份，评论写当前使用，字段回答保留。
+    # wrong：模板用错了并建议另一份。wrong 不是程序认错。还有缺项或冲突才请改用，内容已齐则通过。
+    if suggest and (gaps or structural or conflicts):
         return _result(
             status="no_match", recommendation_status="recommended", label_verdict="failed",
             comment_kind="template",
             comment_parts={"reason": cleaned["reason"], "template": chosen, "content": gaps,
-                           "conflicts": conflicts},
+                           "structure": structural, "conflicts": conflicts},
             maintainer=None, assessment=assessment,
             recommendation={"status": "recommended", "template": chosen, "reason": cleaned["reason"],
                             "maintainer": None})
