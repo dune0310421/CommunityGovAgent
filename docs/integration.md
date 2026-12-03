@@ -53,6 +53,10 @@ PostgreSQL  events / reports
 
 标签名固定为 `issue-check-passed` 和 `issue-check-failed`。服务不会创建它们，仓库里需要事先存在。写入失败只记在该任务上，任务仍完成，其他任务不受影响。新标签写成功后才移除相反标签。`label_action=rejected` 之后，如果标题和正文不再变化，后续通知会变成 `skipped_unchanged`，不会自动重试打标签。
 
+未通过检查的 Issue 会在 `issue_deadlines` 记下到期时间。从结论落库的上海时区时刻起，向后数 `CLOSE_AFTER_WORKING_DAYS` 个工作日，时分秒不变，落库当天不计入。工作日用 `chinesecalendar` 判断，数据在安装包内，不访问外部接口。同一正文再次未通过不重新计时；正文变化后仍未通过则重新计时；检查通过或 Issue 已关闭则取消。节假日数据尚未收录目标年份时，该条记为 `failed`，不估算日期，检查评论和标签照常完成。
+
+`ISSUE_TIMEOUT_CLOSE_ENABLED=1` 时，独立的 `closer` 进程到期后用 `ATOMGIT_TOKEN` 先发一条提醒，再关闭 Issue。提醒文案是：因提交内容超过该工作日数仍未满足社区规范性要求，已自动关闭该 Issue。如需继续处理，请根据Issue模板规范优化内容并重新设置Issue 为“进行中”状态。`0` 时进程保持运行，不发提醒，也不关闭。关闭不进入分析队列。该令牌需要能修改 Issue 状态。失败记录可用 `docker compose exec -T closer python -m issue_gov.closeout --retry-failed` 恢复，它不触碰分析队列和死信。
+
 一次检查完成后，`events.result` 是 JSON：
 
 | 字段 | 取值 |
@@ -81,14 +85,16 @@ owner/repo:
 owner/another-repo: []
 ```
 
-未列出的仓库会被忽略。名单下的账号只用于维护者建议。修改 `.env` 或 `repository.yml` 后执行 `docker compose up -d`，接收服务和消费者才会重新读取。
+未列出的仓库会被忽略。名单下的账号只用于维护者建议。修改 `.env` 或 `repository.yml` 后执行 `docker compose up -d`，接收服务、消费者和关闭进程才会重新读取。
 
 `.env` 至少要有：
 
 | 变量 | 作用 |
 | --- | --- |
 | `WEBHOOK_SECRET` | Webhook 密码，对应请求头 `X-GitCode-Token` |
-| `ATOMGIT_TOKEN` | 读取 Issue、模板和发表评论的服务账号令牌 |
+| `ATOMGIT_TOKEN` | 读取 Issue、模板和发表评论的服务账号令牌。超时关闭也用这把令牌发提醒并关闭 Issue |
+| `ISSUE_TIMEOUT_CLOSE_ENABLED` | 超时关闭开关。`1` 开启，`0` 不发提醒也不关闭。未填写时按 `1`。不影响检查、评论和标签 |
+| `CLOSE_AFTER_WORKING_DAYS` | 未通过后等待的工作日数，默认 `2`，范围 1 到 30。周末、法定节假日和调休休息日不计，调休补班计入 |
 | `LLM_API_KEY` 或 `LLM_API_KEYS` | 模型密钥。多个密钥用英文逗号分隔。配置后模型参与每次检查；不配置时只做程序的模板匹配 |
 | `LLM_BASE_URL` | 模型服务地址 |
 | `LLM_MODEL` | 模型名 |
@@ -138,7 +144,7 @@ docker compose exec -T consumer python -m issue_gov.worker --retry-failed
 
 | 组件 | 作用 |
 | --- | --- |
-| PostgreSQL | 任务 `events`、报告 `reports`、已检查内容 `issue_checks`、待确认评论 `pending_comments`、维护者建议 `maintainer_suggestions`、接口冷却 `api_cooldown` |
+| PostgreSQL | 任务 `events`、报告 `reports`、已检查内容 `issue_checks`、待确认评论 `pending_comments`、维护者建议 `maintainer_suggestions`、接口冷却 `api_cooldown`、超时关闭 `issue_deadlines` |
 | RabbitMQ | 待分析队列 `issue.analysis`，死信队列 `issue.analysis.dlq` |
 | Elasticsearch | 本服务不使用 |
 

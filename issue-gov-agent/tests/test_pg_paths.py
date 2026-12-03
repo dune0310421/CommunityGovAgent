@@ -411,6 +411,21 @@ class PostgresPathTests(unittest.TestCase):
         queued = [row for row in rows.values() if row["state"] == "queued"]
         self.assertTrue(all(row["next_attempt"] == 0 for row in queued))
 
+    def test_deadline_claim_skips_a_row_another_worker_holds(self):
+        """PostgreSQL 领取使用 SKIP LOCKED，第二次领取拿不到同一条。"""
+        from issue_gov.closeout.schedule import claim
+        with self.connect() as db:
+            db.execute("DELETE FROM issue_deadlines")
+            db.execute("""INSERT INTO issue_deadlines
+                          (repository, issue_number, content_hash, failed_at, due_at, state,
+                           lease_until, attempts, updated_at)
+                          VALUES ('example/repo', 9, 'abc', 1, 1, 'armed', 0, 0, 1)""")
+        first = claim(self.config, 10, "owner-a")
+        second = claim(self.config, 10, "owner-b")
+        self.assertEqual(first["state"], "closing")
+        self.assertEqual(first["owner"], "owner-a")
+        self.assertIsNone(second)
+
 
 if __name__ == "__main__":
     unittest.main()

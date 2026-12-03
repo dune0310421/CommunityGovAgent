@@ -3,7 +3,6 @@
 from dataclasses import replace
 from datetime import datetime, timezone
 import fcntl
-import hashlib
 import json
 import logging
 import math
@@ -20,15 +19,15 @@ from common.atomgit import AtomGit
 from common.errors import IssueProcessingError
 from common.store import connect, initialize
 from issue_gov.analysis import run_checks as analyze_issue
+from issue_gov.content import issue_content_hash
 from issue_gov.queues import ISSUE_ANALYSIS
 from issue_gov.settings import Config
+from issue_gov.verdict import verdict_labels as _verdict_labels
 
 LOG = logging.getLogger("issue-gov-webhook")
 MAX_ATTEMPTS = 5  # 每个事件最多完成 5 次处理尝试；进程中断不消耗次数
 # 分析要尽快出结果。可重试失败只留出投递线程的领取空隙，不再按几十秒到数分钟退避。
 RETRY_DELAY = 5
-CHECK_PASSED_LABEL = "issue-check-passed"
-CHECK_FAILED_LABEL = "issue-check-failed"
 
 
 def _issue_edit_time(issue: dict) -> float | None:
@@ -44,20 +43,6 @@ def _issue_edit_time(issue: dict) -> float | None:
         return value.timestamp() if value.tzinfo is not None else None
     except (ValueError, TypeError, OverflowError):
         return None
-
-
-def issue_content_hash(issue: dict) -> str:
-    """校验并计算标题、正文的内容标识，不把评论数或更新时间算作正文修改。
-
-    Args:
-        issue: AtomGit 返回的 Issue 对象，正文允许为 None。
-    Returns:
-        标题和正文的 SHA-256；字段无效时抛出可重试的 IssueProcessingError。
-    """
-    title, body = issue.get("title"), issue.get("body")
-    if not isinstance(title, str) or (body is not None and not isinstance(body, str)):
-        raise IssueProcessingError("Issue 标题或正文格式不正确")
-    return hashlib.sha256(json.dumps([title, body or ""], ensure_ascii=False).encode()).hexdigest()
 
 
 def _save_maintainer_suggestion(db, repository: str, number: int, suggestion: dict) -> int:
@@ -78,35 +63,6 @@ def _save_maintainer_suggestion(db, repository: str, number: int, suggestion: di
                          (repository, issue_number, created_at, reason, suggestion, mtr) VALUES (?, ?, ?, ?, ?, ?)""",
                       (repository, number, datetime.now(timezone.utc).isoformat(),
                        suggestion["reason"], suggestion["suggestion"], suggestion["mtr"])).lastrowid
-
-
-def _verdict_labels(summary: dict) -> tuple[str, str] | None:
-    """按检查结论选择要写入的标签，以及需要去掉的相反标签。
-
-    摘要里的 label_verdict 优先。没有该字段时，通过、以及未匹配但推荐认为不适用，
-    使用 issue-check-passed。部分匹配和其余未匹配使用 issue-check-failed。
-    模板故障、关闭和未变化没有结论时不改标签。
-
-    Args:
-        summary: 分析摘要。可包含 label_verdict、status 和 recommendation_status。
-    Returns:
-        (要添加的标签, 要移除的相反标签)；没有结论时返回 None。
-    """
-    verdict = summary.get("label_verdict")
-    if verdict == "passed":
-        return CHECK_PASSED_LABEL, CHECK_FAILED_LABEL
-    if verdict == "failed":
-        return CHECK_FAILED_LABEL, CHECK_PASSED_LABEL
-    if verdict == "unchanged":
-        return None
-    status = summary.get("status")
-    passed = status == "pass" or (
-        status == "no_match" and summary.get("recommendation_status") == "not_applicable")
-    if passed:
-        return CHECK_PASSED_LABEL, CHECK_FAILED_LABEL
-    if status in {"partial_match", "no_match"}:
-        return CHECK_FAILED_LABEL, CHECK_PASSED_LABEL
-    return None
 
 
 def _assign_check_label(client: AtomGit, repository: str, number: int, summary: dict) -> dict:
@@ -145,6 +101,21 @@ def _assign_check_label(client: AtomGit, repository: str, number: int, summary: 
     return record
 
 
+def _sync_deadline(db, config: Config, repository: str, number: int, digest: str, summary: dict) -> None:
+    """在当前检查事务内更新超时关闭记录。"""
+    from issue_gov.closeout.schedule import sync_after_check
+
+    sync_after_check(db, repository, number, digest, summary, time.time(), config.close_after_working_days)
+
+
+def _clear_deadline(config: Config, repository: str, number: int) -> None:
+    """Issue 已关闭时取消尚未完成的超时关闭。"""
+    from issue_gov.closeout.schedule import cancel_open
+
+    with connect(config) as db:
+        cancel_open(db, repository, number, time.time(), "Issue 已关闭")
+
+
 def _process_issue(config: Config, repository: str, number: int, *, client: AtomGit,
                    checks=None) -> dict:
     """读取 Issue 和模板，按分析决定静默记录或新增、更新评论。
@@ -174,6 +145,7 @@ def _process_issue(config: Config, repository: str, number: int, *, client: Atom
     if "pull_request" in issue:
         raise IssueProcessingError("该编号对应 Pull Request，不能执行 Issue 检查", retryable=False)
     if issue.get("state") == "closed":
+        _clear_deadline(config, repository, number)
         return {"status": "skipped_closed", "comment_action": "skipped_closed", "label_action": "skipped"}
     digest = issue_content_hash(issue)
     with connect(config) as db:
@@ -261,6 +233,7 @@ def _process_issue(config: Config, repository: str, number: int, *, client: Atom
     if latest.get("state") == "closed":
         action = "skipped_closed"
         extra["label_action"] = "skipped"
+        _clear_deadline(config, repository, number)
     elif issue_content_hash(latest) != digest:
         raise IssueProcessingError("检查期间 Issue 内容已修改，将重新读取并检查")
     else:
@@ -297,6 +270,7 @@ def _process_issue(config: Config, repository: str, number: int, *, client: Atom
                         json.dumps(snapshot, ensure_ascii=False) if snapshot else None))
             db.execute("DELETE FROM pending_comments WHERE repository = ? AND issue_number = ?",
                        (repository, number))
+            _sync_deadline(db, config, repository, number, digest, summary)
         extra.update(_assign_check_label(client, repository, number, summary))
     return {**summary, **extra, "comment_action": action}
 

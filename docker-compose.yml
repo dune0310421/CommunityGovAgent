@@ -113,6 +113,35 @@ services:
     mem_limit: 768m
     restart: unless-stopped
 
+  closer:
+    # 不消费分析队列。检查进程写入到期记录，这里到期后用同一令牌发提醒并关闭。
+    deploy:
+      replicas: 1
+    build:
+      context: .
+      dockerfile: issue-gov-agent/Dockerfile
+      target: receiver
+    command: ["python", "-m", "issue_gov.closeout"]
+    init: true
+    user: "${CONTAINER_UID:-1000}:${CONTAINER_GID:-1000}"
+    environment:
+      SERVICE_MODE: queue
+      CLOSE_HEALTH_PORT: "7002"
+    volumes:
+      - ./issue-gov-agent/.env:/app/.env:ro
+      - ./issue-gov-agent/repository.yml:/app/repository.yml:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:7002/', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+    mem_limit: 256m
+    restart: unless-stopped
+
 volumes:
   issue_gov_postgres:
   issue_gov_rabbitmq:

@@ -2,7 +2,7 @@
 
 本机两套服务并存时的边界、灰度入口和接手步骤见 [handoff.md](handoff.md)。
 
-接收服务、分析消费者、PostgreSQL 和 RabbitMQ 由仓库根目录的 `docker-compose.yml` 一起启动。检查规则、评论内容和模型推荐与原来的单机进程相同；变化的是任务如何传递和保存。
+接收服务、分析消费者、超时关闭进程、PostgreSQL 和 RabbitMQ 由仓库根目录的 `docker-compose.yml` 一起启动。检查规则、评论内容和模型推荐与原来的单机进程相同；变化的是任务如何传递和保存。超时关闭只读 PostgreSQL 里的到期记录，不消费分析队列。
 
 `manage.py` 与 Supervisor 的启动方式保持不变，仍然使用本机 SQLite。容器不经过 Supervisor，分别执行 `receiver.py` 和 `worker.py` 里的 `main()`。
 
@@ -133,5 +133,5 @@ python3 scripts/concurrency_check.py
 | 任务停在 `dispatching` 且队列里仍有消息 | 等消费者领取。消费者未运行时启动即可，不会因为停留超时再投一份 |
 | 任务停在 `dispatching` 但队列是空的 | 旧版本可能把消息确认丢了。把这些行改回 `queued` 且 `next_attempt` 设为当前时间，由重试线程重新投递。当前版本在代理确认前不会写成 `dispatching` |
 | 任务 `failed` 且 `dead_lettered=1` | 查看 `last_error` 和死信队列，修复密钥或模型配置后执行 `scripts/service retry` |
-| 修改 `.env` 或仓库名单后未生效 | `scripts/service compose restart receiver consumer`；需要重建镜像时执行 `docker compose --env-file issue-gov-agent/.env up -d --build`，副本数仍以 `consumer.deploy.replicas` 为准 |
+| 修改 `.env` 或仓库名单后未生效 | `scripts/service compose restart receiver consumer closer`；需要重建镜像时执行 `docker compose --env-file issue-gov-agent/.env up -d --build`，副本数仍以 `consumer.deploy.replicas` 为准 |
 | 只想恢复单机 | 不要设置 `SERVICE_MODE`，继续使用 `manage.py` |

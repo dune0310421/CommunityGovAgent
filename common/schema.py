@@ -62,6 +62,14 @@ def apply_sqlite(db) -> None:
     if "checks" not in report_columns:
         db.execute("ALTER TABLE reports ADD COLUMN checks TEXT")
     db.execute("CREATE INDEX IF NOT EXISTS reports_issue ON reports(repository, issue_number)")
+    db.execute("""CREATE TABLE IF NOT EXISTS issue_deadlines (
+        repository TEXT NOT NULL, issue_number INTEGER NOT NULL, content_hash TEXT NOT NULL,
+        failed_at REAL NOT NULL, due_at REAL, state TEXT NOT NULL, owner TEXT,
+        lease_until REAL NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0,
+        comment_marker TEXT, last_error TEXT, updated_at REAL NOT NULL,
+        PRIMARY KEY (repository, issue_number)
+    )""")
+    db.execute("CREATE INDEX IF NOT EXISTS issue_deadlines_due ON issue_deadlines(state, due_at)")
 
 
 def apply_postgres(connection) -> None:
@@ -129,3 +137,11 @@ def apply_postgres(connection) -> None:
     )""")
     connection.execute("ALTER TABLE reports ADD COLUMN IF NOT EXISTS checks TEXT")
     connection.execute("CREATE INDEX IF NOT EXISTS reports_issue ON reports(repository, issue_number)")
+    connection.execute("""CREATE TABLE IF NOT EXISTS issue_deadlines (
+        repository TEXT NOT NULL, issue_number BIGINT NOT NULL, content_hash TEXT NOT NULL,
+        failed_at DOUBLE PRECISION NOT NULL, due_at DOUBLE PRECISION, state TEXT NOT NULL, owner TEXT,
+        lease_until DOUBLE PRECISION NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0,
+        comment_marker TEXT, last_error TEXT, updated_at DOUBLE PRECISION NOT NULL,
+        PRIMARY KEY (repository, issue_number)
+    )""")
+    connection.execute("CREATE INDEX IF NOT EXISTS issue_deadlines_due ON issue_deadlines(state, due_at)")

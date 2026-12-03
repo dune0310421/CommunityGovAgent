@@ -106,6 +106,7 @@ class WorkerTests(unittest.TestCase):
         with receiver.connect(self.config) as db:
             self.assertEqual(db.execute("SELECT COUNT(*) FROM issue_checks").fetchone()[0], 1)
             self.assertEqual(db.execute("SELECT COUNT(*) FROM maintainer_suggestions").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM issue_deadlines").fetchone()[0], 0)
         self.assertFalse(any("/actions/" in c.args[1] for c in api.call_args_list))
         row = receiver.queue_snapshot(self.config)["recent"][0]
         self.assertEqual(row["state"], "completed")
@@ -139,6 +140,12 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(result, {**output["summary"], "comment_action": "created",
                                   "label": "issue-check-failed", "label_action": "assigned"})
         self.assertNotIn("comment_action", output["summary"])
+        with receiver.connect(self.config) as db:
+            deadline = db.execute("""SELECT state, content_hash FROM issue_deadlines
+                                     WHERE repository=? AND issue_number=?""",
+                                  ("example/repo", 12)).fetchone()
+        self.assertEqual(deadline["state"], "armed")
+        self.assertEqual(deadline["content_hash"], worker.issue_content_hash(ISSUE))
 
     def test_worker_obeys_analysis_comment_decision_without_interpreting_status(self):
         """新增检查状态时，Worker 仍只消费分析入口给出的发布决定。"""

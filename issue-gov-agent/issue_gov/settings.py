@@ -18,6 +18,7 @@ CONFIG_KEYS = (
     "WEBHOOK_DB", "DATABASE_URL", "RABBITMQ_URL", "SERVICE_MODE",
     "POSTGRES_USER", "POSTGRES_PASSWORD", "POSTGRES_DB", "POSTGRES_HOST",
     "RABBITMQ_USER", "RABBITMQ_PASSWORD", "RABBITMQ_HOST",
+    "ISSUE_TIMEOUT_CLOSE_ENABLED", "CLOSE_AFTER_WORKING_DAYS",
 )
 
 # 数据库和队列地址由账号和口令拼出。只有容器进程带 SERVICE_MODE=queue 时才采用。
@@ -49,6 +50,8 @@ class Config:
         llm_key_retries: 每个密钥在首次请求失败后的重试次数。
         llm_key_retry_interval: 同一密钥相邻两次请求的间隔秒数。
         llm_failover: 为 True 时按密钥轮换；manage.py 启动的单密钥模式保持一次调用。
+        timeout_close_enabled: 为 True 时关闭进程到期后发提醒并关闭 Issue。
+        close_after_working_days: 未通过后等待的工作日数。
     """
 
     secret: str = field(repr=False) # 凭据不出现在配置对象的打印结果中，避免意外写入日志；字段本身仍可读取
@@ -65,6 +68,8 @@ class Config:
     llm_key_retries: int = 2
     llm_key_retry_interval: float = 10.0
     llm_failover: bool = False
+    timeout_close_enabled: bool = True
+    close_after_working_days: int = 2
 
     @classmethod
     def from_file(cls) -> "Config":
@@ -135,6 +140,9 @@ class Config:
         database_url, rabbitmq_url = _service_urls(env)
         retries = _bounded_int(env, "LLM_KEY_RETRIES", 2, upper=10)
         interval = _bounded_float(env, "LLM_KEY_RETRY_INTERVAL", 10, upper=300)
+        close_days = _bounded_int(env, "CLOSE_AFTER_WORKING_DAYS", 2, upper=30)
+        if close_days < 1:
+            raise ValueError("CLOSE_AFTER_WORKING_DAYS 必须是 1 到 30 之间的整数")
         return cls(
             secret=required("WEBHOOK_SECRET"),
             token=required("ATOMGIT_TOKEN"),
@@ -150,6 +158,8 @@ class Config:
             llm_key_retries=retries,
             llm_key_retry_interval=interval,
             llm_failover=llm_failover,
+            timeout_close_enabled=_enabled(env, "ISSUE_TIMEOUT_CLOSE_ENABLED", True),
+            close_after_working_days=close_days,
         )
 
 
@@ -163,6 +173,18 @@ def _model_keys(env: Mapping[str, str], required) -> tuple[tuple[str, ...], str,
         return keys, keys[0], True
     single = required("LLM_API_KEY")
     return (single,), single, False
+
+
+def _enabled(env: Mapping[str, str], name: str, default: bool) -> bool:
+    """读取 0 或 1 开关。留空时使用默认值。"""
+    raw = (env.get(name) or "").strip()
+    if not raw:
+        return default
+    if raw == "1":
+        return True
+    if raw == "0":
+        return False
+    raise ValueError(f"{name} 必须是 0 或 1")
 
 
 def _credential(env: Mapping[str, str], name: str) -> str:
