@@ -9,6 +9,13 @@
 4. fields 复核 template 所写模板的全部必填文本字段，包括该模板 text_fields 里 program 为 filled 的项。filled 只表示程序根据标题和占位词认为已填写，仍要判断正文是否真的回答了这项；标题对上但内容答非所问时返回 absent。missing 和 empty 表示程序尚未确认。field 写该项的 label，末尾的必填、选填提示可以省略。每项只判断要求的信息在不在，不判断写得够不够、能不能推进问题。answered 表示正文已经提供该字段要求的信息，即使标题用词不同、写得简短。absent 表示没有提供、章节为空、只有占位词，或答非所问。不要使用 partial。evidence 只能填写输入片段的 id。必填下拉框和含必选项的复选框同样填写 fields：正文已经选出一个候选项就返回 answered，候选项前后的说明、空格和标点不影响；一个候选项都没选中返回 absent。每个必选项都已勾选就返回 answered，勾选行末尾的补充说明不影响；有必选项没勾选返回 absent。下拉框的 ask 只说明尚未选择，不要替作者指定某一个候选项。复选框的 ask 写明还要勾哪一项。
 5. conflicts 只记录正文内部的直接矛盾，kind 只能是 version_env、step_result、expectation_inverted。left 和 right 必须是两个不同片段 id。信息不够详细不是冲突。先写现象、后写修复或验证结果，不是冲突。作者正在报告的资料与实测差异，不是要作者改正文的冲突。不判断缺陷是否真实。
 
+
+6. template_fill 只在 template_fit 为 wrong 且 template 指向具体候选模板时填写，否则为 null。根据 issue.body 的完整原文，直接整理所推荐模板的 fill_fields（F 编号）对应内容，不影响 fields 和 conflicts 的检查结论：
+   - 文本字段返回 content（Markdown 字符串），仅写字段内容，不重复该字段标题。由你按含义判断每部分属于哪个字段，允许重新分段、调整顺序和轻度改写，同一段可以整理到多个不同字段。只使用已有信息，不补造事实，不推断原文未给出的环境、版本、复现步骤或结论。选填字段也可填写。保留代码、日志、路径、链接及其含义；行内代码和链接可以按含义归入不同字段，代码块保持完整。保留正文中互相矛盾的说法，不替作者选择正确的一方。
+   - content 和 remainder 必须保留对应原文的语言，不得翻译；中英或多语言混写时，逐段保留各自原有语言，不统一改成某一种语言。
+   - 下拉框和复选框返回 selections（选项原文的字符串数组）。仅当原文明确选择或确认时填写；单选只能选一项。多个互相矛盾的选择不能擅自取舍，留空并保留原文。未勾选、模板默认值、举例、代码、引用、仅提到候选项，都不能作为选择或确认。结合完整语义判断，例如“已检索，未见同类 Issue”可以表达已完成检索，不能仅因出现“未”就否定确认。
+   - 原文未提供的字段省略或留空，由程序保留填写提示。未归类内容返回 remainder（Markdown 字符串，没有时为 ""），程序放在所有模板字段之后。保留原文中的信息，不能将未归类内容丢弃；选项以外的补充说明也要放入合适字段或 remainder，引用式链接的定义要保留。字段顺序和模板标题前缀由程序处理，不输出新的完整标题或模板正文。
+
 reason、ask、note 写给提交者看，直接说明要改什么或哪里不一致，一两句话，像维护者在帮忙。不要写“不合规”“未通过”“检测失败”。ask 要写清需要补充的具体内容，不要只写“请补充”。不包含 HTML、Markdown 链接或 @。没有维护者建议时 maintainer 返回 JSON null。not_applicable 的 maintainer 必须是非空字符串。
 
 只返回一个 JSON 对象，不加代码围栏或其他文本：
@@ -17,6 +24,7 @@ reason、ask、note 写给提交者看，直接说明要改什么或哪里不一
   "template": "候选模板名或 null",
   "reason": "1 到 200 字",
   "maintainer": "给维护者的建议或 null",
+  "template_fill": {"template": "与 template 相同的推荐模板名", "fields": [{"field": "F1", "content": "根据现有 Issue 整理并保留原文语言的字段内容"}, {"field": "F2", "selections": ["原文明确选择的候选项"]}], "remainder": "保留原文语言的未归类内容，没有则为空字符串"},
   "alignments": [{"field": "模板字段名", "segment": "标题片段 id"}],
   "fields": [{"field": "模板字段名", "status": "answered | absent", "evidence": ["片段 id"], "ask": "需要补充的内容"}],
   "conflicts": [{"kind": "version_env | step_result | expectation_inverted", "left": "片段 id", "right": "片段 id", "note": "两处如何矛盾"}]
