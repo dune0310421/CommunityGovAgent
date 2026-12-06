@@ -21,8 +21,11 @@ def fill_fields(template: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def _validate(raw: Any, template: dict) -> dict[str, dict] | None:
-    """检查字段内容和选项的格式；内容归属、改写及选择依据由模型判断。"""
+    """检查标题、字段和选项的格式；标题前缀识别与内容整理由模型判断。"""
     if not isinstance(raw, dict) or raw.get("template") != template["name"]:
+        return None
+    title = raw.get("title")
+    if not isinstance(title, str) or not title.strip() or "\n" in title or "\r" in title:
         return None
     supplied = raw.get("fields")
     if not isinstance(supplied, list) or not isinstance(raw.get("remainder"), str):
@@ -51,21 +54,6 @@ def _validate(raw: Any, template: dict) -> dict[str, dict] | None:
                 return None
             result[field_id] = {"content": "", "selected": selected}
     return result
-
-
-def filled_title(title: str, template: dict, templates: list[dict] | tuple[dict, ...]) -> str:
-    """只替换仓库已知模板前缀，保留原始标题的具体内容。"""
-    original = title.strip()
-    prefixes = sorted({item.get("title", "").strip() for item in templates} - {""}, key=len, reverse=True)
-    for prefix in prefixes:
-        if original.casefold().startswith(prefix.casefold()):
-            rest = original[len(prefix):]
-            # 普通单词前缀不能误删更长单词的一部分。
-            if not rest or not prefix[-1].isalnum() or rest[0].isspace() or rest[0] in ":：-":
-                original = rest.lstrip(" \t:：-")
-                break
-    prefix = template.get("title", "").strip()
-    return " ".join(part for part in (prefix, original) if part)
 
 
 def _render_body(template: dict, assignments: dict[str, dict], remainder: str, skeleton: str) -> str | None:
@@ -110,15 +98,12 @@ def _render_body(template: dict, assignments: dict[str, dict], remainder: str, s
     return rendered
 
 
-def fill_template(raw: Any, title: str, template: dict, templates: list[dict] | tuple[dict, ...], *,
-                  skeleton: str) -> dict[str, str] | None:
+def fill_template(raw: Any, template: dict, *, skeleton: str) -> dict[str, str] | None:
     """把现有 Issue 内容填入调用方生成的模板正文。
 
     Args:
-        raw: 模型整理的字段内容、选项和未归类内容。
-        title: 原 Issue 标题。
+        raw: 模型整理的不含类型前缀的标题、字段内容、选项和未归类内容。
         template: 推荐的已解析模板。
-        templates: 仓库候选模板，用于识别原标题前缀。
         skeleton: 已按推荐模板生成的可复制 Markdown 正文。
     Returns:
         填充后的 title 和 body；返回格式无效或无法对应模板章节时返回 None，
@@ -130,4 +115,5 @@ def fill_template(raw: Any, title: str, template: dict, templates: list[dict] | 
     rendered = _render_body(template, assignments, raw["remainder"], skeleton)
     if rendered is None:
         return None
-    return {"title": filled_title(title, template, templates), "body": rendered}
+    title = " ".join(part for part in (template.get("title", "").strip(), raw["title"].strip()) if part)
+    return {"title": title, "body": rendered}

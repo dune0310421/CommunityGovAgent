@@ -10,7 +10,8 @@
 5. conflicts 只记录正文内部的直接矛盾，kind 只能是 version_env、step_result、expectation_inverted。left 和 right 必须是两个不同片段 id。信息不够详细不是冲突。先写现象、后写修复或验证结果，不是冲突。作者正在报告的资料与实测差异，不是要作者改正文的冲突。不判断缺陷是否真实。
 
 
-6. template_fill 只在 template_fit 为 wrong 且 template 指向具体候选模板时填写，否则为 null。根据 issue.body 的完整原文，直接整理所推荐模板的 fill_fields（F 编号）对应内容，不影响 fields 和 conflicts 的检查结论：
+6. template_fill 只在 template_fit 为 wrong 且 template 指向具体候选模板时填写，否则为 null。根据 issue.title 和 issue.body 的完整原文整理标题及所推荐模板的 fill_fields（F 编号）对应内容，不影响 fields 和 conflicts 的检查结论：
+   - title 返回去掉类型前缀后的原标题主体。根据语义识别原标题开头表示 Issue 类别的标记，例如`[Bug]`,`[Documentation|文档反馈]`等。类型标记也包括冒号式提交类型及带作用域的写法；连续或嵌套的类型标记均需移除，作用域从前缀中拆出并保留在标题主体中。除类型标记及其分隔符外，原标题主体必须逐字保留，包括原文语言、算子名、模块名、版本、作用域，以及末尾括号内的硬件型号等限定信息；不得摘要、翻译、改写或补造标题，也不得因正文已包含相关信息就从标题省略。不要把所有括号内容都当作类型前缀，例如 [QBMMV3] 等算子名应保留。没有类型前缀时原样返回原标题主体。
    - 文本字段返回 content（Markdown 字符串），仅写字段内容，不重复该字段标题。由你按含义判断每部分属于哪个字段，允许重新分段、调整顺序和轻度改写，同一段可以整理到多个不同字段。只使用已有信息，不补造事实，不推断原文未给出的环境、版本、复现步骤或结论。选填字段也可填写。保留代码、日志、路径、链接及其含义；行内代码和链接可以按含义归入不同字段，代码块保持完整。保留正文中互相矛盾的说法，不替作者选择正确的一方。
    - content 和 remainder 必须保留对应原文的语言，不得翻译；中英或多语言混写时，逐段保留各自原有语言，不统一改成某一种语言。
    - 下拉框和复选框返回 selections（选项原文的字符串数组）。仅当原文明确选择或确认时填写；单选只能选一项。多个互相矛盾的选择不能擅自取舍，留空并保留原文。未勾选、模板默认值、举例、代码、引用、仅提到候选项，都不能作为选择或确认。结合完整语义判断，例如“已检索，未见同类 Issue”可以表达已完成检索，不能仅因出现“未”就否定确认。
@@ -24,7 +25,7 @@ reason、ask、note 写给提交者看，直接说明要改什么或哪里不一
   "template": "候选模板名或 null",
   "reason": "1 到 200 字",
   "maintainer": "给维护者的建议或 null",
-  "template_fill": {"template": "与 template 相同的推荐模板名", "fields": [{"field": "F1", "content": "根据现有 Issue 整理并保留原文语言的字段内容"}, {"field": "F2", "selections": ["原文明确选择的候选项"]}], "remainder": "保留原文语言的未归类内容，没有则为空字符串"},
+  "template_fill": {"template": "与 template 相同的推荐模板名", "title": "去掉类型前缀后的原标题主体，保留原文语言及其余内容", "fields": [{"field": "F1", "content": "根据现有 Issue 整理并保留原文语言的字段内容"}, {"field": "F2", "selections": ["原文明确选择的候选项"]}], "remainder": "保留原文语言的未归类内容，没有则为空字符串"},
   "alignments": [{"field": "模板字段名", "segment": "标题片段 id"}],
   "fields": [{"field": "模板字段名", "status": "answered | absent", "evidence": ["片段 id"], "ask": "需要补充的内容"}],
   "conflicts": [{"kind": "version_env | step_result | expectation_inverted", "left": "片段 id", "right": "片段 id", "note": "两处如何矛盾"}]
