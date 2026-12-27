@@ -6,6 +6,8 @@ from typing import Any, Mapping
 
 # 规范性检查。参数为空表示使用当前的模板格式检查，不附加额外条件。
 COMPLIANCE = "compliance"
+# 有效性检查
+VALIDITY = "validity"
 
 
 @dataclass(frozen=True)

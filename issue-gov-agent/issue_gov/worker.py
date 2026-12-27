@@ -17,12 +17,14 @@ import time
 
 from common.atomgit import AtomGit
 from common.errors import IssueProcessingError
-from common.store import connect, initialize
-from issue_gov.analysis import run_checks as analyze_issue
+from common.store import connect, initialize, lock_issue
+from issue_gov.analysis import run_checks as analyze_issue, run_validity
+from issue_gov.checks.tools.validity.run import TOTAL_SECONDS, repository_profile
+from issue_gov.checks.base import VALIDITY, dump_checks, parse_checks
 from issue_gov.content import issue_content_hash
 from issue_gov.queues import ISSUE_ANALYSIS
 from issue_gov.settings import Config
-from issue_gov.verdict import verdict_labels as _verdict_labels
+from issue_gov.verdict import CHECK_PASSED_LABEL, verdict_labels as _verdict_labels
 
 LOG = logging.getLogger("issue-gov-webhook")
 MAX_ATTEMPTS = 5  # 每个事件最多完成 5 次处理尝试；进程中断不消耗次数
@@ -116,6 +118,61 @@ def _clear_deadline(config: Config, repository: str, number: int) -> None:
         cancel_open(db, repository, number, time.time(), "Issue 已关闭")
 
 
+def _validity_context(repository, summary, comment):
+    """保存规范性通过时的最小上下文，验证配置错误由下游任务处理。"""
+    labels = _verdict_labels(summary)
+    if not labels or labels[0] != CHECK_PASSED_LABEL:
+        return None
+    try:
+        if repository_profile(repository) is None:
+            return None
+    except IssueProcessingError:
+        # 加载配置的失败不能使规范性报告丢失。子任务会重新读取并记录错误。
+        pass
+    assessment = summary.get("assessment") or {}
+    return json.dumps({"summary": {"label_verdict": "passed", "assessment": {
+        key: assessment.get(key) for key in ("template_fit", "template")}},
+        "comment": comment}, ensure_ascii=False)
+
+
+def _start_validity(db, row):
+    """首次领取时保存截止时间。重投、进程接管和自动重试共用同一预算。"""
+    checks = json.loads(row["checks"])
+    params = checks[0]["parameters"]
+    if "expires_at" not in params:
+        params["expires_at"] = time.time() + TOTAL_SECONDS
+        db.execute("UPDATE events SET checks=? WHERE event_id=?", (dump_checks(checks), row["event_id"]))
+    # 仅传给本次处理进程，数据库中的任务描述不包含回调或令牌。
+    params["_event_id"] = row["event_id"]
+    return checks
+
+
+def _validity_budget(config, params):
+    """在模型请求发出前按原计数原子更新，防止接管或重投重置调用上限。"""
+    event_id = params.get("_event_id")
+    if not event_id:
+        return {}
+
+    def reserve(calls, retried):
+        with connect(config) as db:
+            row = db.execute("SELECT checks FROM events WHERE event_id=? AND state='running'",
+                             (event_id,)).fetchone()
+            if row:
+                checks = json.loads(row["checks"])
+                current = checks[0]["parameters"]
+                if current.get("model_calls", 0) == calls - 1 and current["digest"] == params["digest"]:
+                    current.update(model_calls=calls, model_retried=retried)
+                    updated = db.execute("""UPDATE events SET checks=? WHERE event_id=?
+                                            AND state='running' AND checks=?""",
+                                         (dump_checks(checks), event_id, row["checks"]))
+                    if updated.rowcount:
+                        return
+            raise IssueProcessingError("有效性任务状态或模型调用计数已变化")
+
+    return dict(calls=params.get("model_calls", 0), retried=params.get("model_retried", False),
+                reserve=reserve)
+
+
 def _process_issue(config: Config, repository: str, number: int, *, client: AtomGit,
                    checks=None) -> dict:
     """读取 Issue 和模板，按分析决定静默记录或新增、更新评论。
@@ -153,8 +210,18 @@ def _process_issue(config: Config, repository: str, number: int, *, client: Atom
                              (repository, number)).fetchone()
         pending = db.execute("SELECT * FROM pending_comments WHERE repository = ? AND issue_number = ?",
                              (repository, number)).fetchone()
+    tasks = parse_checks(checks)
+    validity = len(tasks) == 1 and tasks[0].kind == VALIDITY
+    saved = checked["validity_context"] if checked is not None else None
+    if validity:
+        if not saved or checked["content_hash"] != digest or tasks[0].parameters.get("digest") != digest:
+            return {"status": "skipped_stale", "comment_action": "unchanged", "label_action": "skipped"}
+    elif any(t.kind == VALIDITY for t in tasks):
+        # 兼容已入队的旧式组合任务，验证独立排队。
+        checks = dump_checks([t.to_dict() for t in tasks if t.kind != VALIDITY])
     # 有未确认发送时，旧的已检查记录不足以证明当前最后一条评论对应最新内容。
-    if checked is not None and checked["content_hash"] == digest and pending is None:
+    if not validity and checked is not None and checked["content_hash"] == digest and (
+            pending is None or saved):
         return {"status": "skipped_unchanged", "comment_action": "unchanged", "label_action": "skipped"}
     pending_summary = json.loads(pending["summary"]) if pending is not None else {}
     delivery = pending_summary.pop("delivery", {})
@@ -165,7 +232,7 @@ def _process_issue(config: Config, repository: str, number: int, *, client: Atom
     publish_comment = pending_summary.pop("publish_comment", False)
     resume = (pending is not None and pending["content_hash"] == digest
               and publish_comment)
-    snapshot = None
+    snapshot = delivery.get("assessment_snapshot")
     if resume:
         # 使用已保存的发布决定；旧记录缺少决定时重新分析。
         summary = pending_summary
@@ -173,35 +240,45 @@ def _process_issue(config: Config, repository: str, number: int, *, client: Atom
         suggestion = delivery.get("maintainer_suggestion")
         edit_time = delivery.get("issue_updated_at", edit_time)
         body, marker = pending["body"], pending["marker"]
+        public_comment = body.removesuffix("\n\n" + marker)
         published = client.has_comment(repository, number, marker)
     else:
-        # 检查是否有已完成的评论或者待确认发送的评论记录
-        has_checked_comment = checked is not None and bool(checked["comment_marker"])
-        has_pending_comment = pending is not None and bool(publish_comment)
-        previously_commented = has_checked_comment or has_pending_comment
-        prior_snapshot = None
-        if checked is not None and checked["assessment_snapshot"]:
-            try:
-                prior_snapshot = json.loads(checked["assessment_snapshot"])
-            except ValueError:
-                prior_snapshot = None
+        if validity:
+            profile = repository_profile(repository)
+            if profile is None:
+                return {"status": "skipped_disabled", "comment_action": "suppressed", "label_action": "skipped"}
+            context = json.loads(saved)
+            context["expires_at"] = tasks[0].parameters.get("expires_at")
+            context["budget"] = _validity_budget(config, tasks[0].parameters)
+            analysis_result = run_validity(issue, context, profile, config, repository, number)
+        else:
+            # 检查是否有已完成的评论或者待确认发送的评论记录
+            has_checked_comment = checked is not None and bool(checked["comment_marker"])
+            has_pending_comment = pending is not None and bool(publish_comment)
+            previously_commented = has_checked_comment or has_pending_comment
+            prior_snapshot = None
+            if checked is not None and checked["assessment_snapshot"]:
+                try:
+                    prior_snapshot = json.loads(checked["assessment_snapshot"])
+                except ValueError:
+                    prior_snapshot = None
 
-        template_files = client.templates(repository)
-        recommend_with = {}
-        if config.llm_failover:
-            recommend_with = {
-                "agent_api_keys": config.agent_api_keys or ((config.agent_api_key,) if config.agent_api_key else ()),
-                "llm_key_retries": config.llm_key_retries,
-                "llm_key_retry_interval": config.llm_key_retry_interval,
-            }
-        analysis_result = analyze_issue(
-            issue["title"], issue.get("body") or "", template_files,
-            config.agent_api_key, config.llm_model, config.llm_base_url,
-            repository=repository, number=number, maintainers=config.maintainers.get(repository, ()),
-            previously_commented=previously_commented,
-            checks=checks,
-            prior_snapshot=prior_snapshot,
-            **recommend_with)
+            template_files = client.templates(repository)
+            recommend_with = {}
+            if config.llm_failover:
+                recommend_with = {
+                    "agent_api_keys": config.agent_api_keys or ((config.agent_api_key,) if config.agent_api_key else ()),
+                    "llm_key_retries": config.llm_key_retries,
+                    "llm_key_retry_interval": config.llm_key_retry_interval,
+                }
+            analysis_result = analyze_issue(
+                issue["title"], issue.get("body") or "", template_files,
+                config.agent_api_key, config.llm_model, config.llm_base_url,
+                repository=repository, number=number, maintainers=config.maintainers.get(repository, ()),
+                previously_commented=previously_commented,
+                checks=checks,
+                prior_snapshot=prior_snapshot,
+                **recommend_with)
         summary = analysis_result["summary"]
         snapshot = summary.pop("assessment_snapshot", None)
         publish_comment = analysis_result["publish_comment"]
@@ -213,14 +290,15 @@ def _process_issue(config: Config, repository: str, number: int, *, client: Atom
         else:
             marker = f"<!-- issue-gov:{secrets.token_hex(24)} -->"
             published = False
-        body = analysis_result["comment"] + "\n\n" + marker
+        public_comment = analysis_result["comment"] if publish_comment else ""
+        body = public_comment + "\n\n" + marker
 
     if not resume and publish_comment and not published:
         # 上一条评估评论仍是最后一条时原地修改；其后已有其他评论则另发一条。
         markers = []
         if pending is not None:
             markers.append(pending["marker"])
-        if checked is not None:
+        if checked is not None and (not validity or checked["comment_marker"]):
             markers.append(checked["comment_marker"])
         comment = client.revisable_comment(repository, number, markers) if markers else None
         if comment is not None:
@@ -235,6 +313,8 @@ def _process_issue(config: Config, repository: str, number: int, *, client: Atom
         extra["label_action"] = "skipped"
         _clear_deadline(config, repository, number)
     elif issue_content_hash(latest) != digest:
+        if validity:
+            return {"status": "skipped_stale", "comment_action": "unchanged", "label_action": "skipped"}
         raise IssueProcessingError("检查期间 Issue 内容已修改，将重新读取并检查")
     else:
         if not publish_comment:
@@ -250,24 +330,33 @@ def _process_issue(config: Config, repository: str, number: int, *, client: Atom
                            (repository, number, digest, marker, body,
                             json.dumps({**summary, "publish_comment": publish_comment,
                                         "delivery": {"comment_id": comment_id, "issue_updated_at": edit_time,
-                                                     "maintainer_suggestion": suggestion}}, ensure_ascii=False)))
+                                                     "assessment_snapshot": snapshot, "maintainer_suggestion": suggestion}}, ensure_ascii=False)))
             action = client.update_comment(repository, comment_id, body) if comment_id is not None else "missing"
             if action == "missing":
                 action = client.create_comment(repository, number, body) if publish_comment else "suppressed"
         saved_marker = marker if action != "suppressed" else checked["comment_marker"] if checked is not None else None
         saved_time = checked["issue_updated_at"] if action == "suppressed" and checked is not None else edit_time
         with connect(config) as db:
+            if validity:
+                db.execute("""UPDATE issue_checks SET comment_marker=?, issue_updated_at=?, validity_context=NULL
+                              WHERE repository=? AND issue_number=? AND content_hash=? AND validity_context=?""",
+                           (saved_marker, saved_time, repository, number, digest, saved))
+                db.execute("""DELETE FROM pending_comments WHERE repository=? AND issue_number=?
+                              AND content_hash=? AND marker=?""", (repository, number, digest, marker))
+                return {**summary, "comment_action": action, "label_action": "skipped"}
             if suggestion is not None:
                 extra["maintainer_suggestion_id"] = _save_maintainer_suggestion(
                     db, repository, number, suggestion)
             db.execute("""INSERT INTO issue_checks
-                          (repository, issue_number, content_hash, comment_marker, issue_updated_at, assessment_snapshot)
-                          VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(repository, issue_number)
+                          (repository, issue_number, content_hash, comment_marker, issue_updated_at, assessment_snapshot, validity_context)
+                          VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(repository, issue_number)
                           DO UPDATE SET content_hash=excluded.content_hash, comment_marker=excluded.comment_marker,
                                         issue_updated_at=excluded.issue_updated_at,
-                                        assessment_snapshot=excluded.assessment_snapshot""",
+                                        assessment_snapshot=excluded.assessment_snapshot,
+                                        validity_context=excluded.validity_context""",
                        (repository, number, digest, saved_marker, saved_time,
-                        json.dumps(snapshot, ensure_ascii=False) if snapshot else None))
+                        json.dumps(snapshot, ensure_ascii=False) if snapshot else None,
+                        _validity_context(repository, summary, public_comment)))
             db.execute("DELETE FROM pending_comments WHERE repository = ? AND issue_number = ?",
                        (repository, number))
             _sync_deadline(db, config, repository, number, digest, summary)
@@ -318,26 +407,22 @@ def process_one(
             if cooldown is not None and cooldown["until"] > now:
                 return False
             # 领取一条待处理事件
-            row = db.execute("""SELECT e.* FROM events e WHERE e.state = 'queued' AND e.next_attempt <= ?
-                                AND NOT EXISTS (SELECT 1 FROM events waiting
-                                    WHERE waiting.repository = e.repository AND waiting.issue_number = e.issue_number
-                                      AND waiting.state = 'queued' AND waiting.next_attempt > ?)
-                                ORDER BY e.updated_at LIMIT 1""", (now, now)).fetchone()
+            row = db.execute("""SELECT * FROM events WHERE state = 'queued' AND next_attempt <= ?
+                                ORDER BY updated_at LIMIT 1""", (now,)).fetchone()
             if row is None:
                 return False
-            # 领取尚需处理的请求，沿用已有重试预算。
-            attempt = db.execute("""SELECT MAX(attempts) FROM events WHERE repository = ?
-                                    AND issue_number = ? AND state = 'queued'""",
-                                 (row["repository"], row["issue_number"])).fetchone()[0] + 1
+            # 同一 Issue 的编辑已由接收端合并。每个阶段只领取自己的事件。
+            attempt = row["attempts"] + 1
             db.execute("""UPDATE events SET state = 'running', attempts = ?, updated_at = ?, owner = NULL,
                           handoff = 0
-                          WHERE repository = ? AND issue_number = ? AND state = 'queued'""",
-                       (attempt, now, row["repository"], row["issue_number"]))
+                          WHERE event_id = ? AND state = 'queued'""",
+                       (attempt, now, row["event_id"]))
+            stored_checks = row["checks"] if "checks" in row.keys() else None  # noqa: SIM118
+            if row["event_id"].startswith("validity:"):
+                stored_checks = _start_validity(db, row)
 
         # 执行处理和评论
         try:
-            # sqlite3.Row 和 PostgreSQL Row 都支持 keys()；老库可能没有 checks 列。
-            stored_checks = row["checks"] if "checks" in row.keys() else None  # noqa: SIM118
             result = _process_issue(config, row["repository"], row["issue_number"], client=client,
                                     checks=stored_checks)
             if not isinstance(result, dict) or not result.get("comment_action"):
@@ -402,6 +487,14 @@ def retry_failed(config: Config) -> int:
     """
     initialize(config)
     with connect(config) as db:
+        # 手动重启失败任务时，下一次领取重新计时。
+        failed = db.execute("SELECT event_id, checks FROM events WHERE state='failed' AND event_id LIKE ?",
+                            ("validity:%",))
+        for row in failed.fetchall():
+            checks = json.loads(row["checks"])
+            checks[0]["parameters"].pop("expires_at", None)
+            db.execute("UPDATE events SET checks=? WHERE event_id=? AND state='failed'",
+                       (dump_checks(checks), row["event_id"]))
         count = db.execute("""UPDATE events SET state = 'queued', attempts = 0, dead_lettered = 0,
                               next_attempt = 0, updated_at = ?, owner = NULL WHERE state = 'failed'""",
                            (time.time(),)).rowcount
@@ -447,6 +540,12 @@ def save_success(config: Config, event_id: str, attempt: int, result: dict, now:
     payload = json.dumps(result, ensure_ascii=False)
     guard, extra = _holder_clause(owner)
     with connect(config) as db:
+        if config.database_url and not event_id.startswith("validity:"):
+            # 与接收端串行，避免新编辑覆盖父事件时漏掉刚创建的子事件。
+            issue = db.execute("SELECT repository, issue_number FROM events WHERE event_id=?",
+                               (event_id,)).fetchone()
+            if issue:
+                lock_issue(db, issue["repository"], issue["issue_number"])
         updated = db.execute(f"""UPDATE events SET state = CASE WHEN state='superseded' THEN state ELSE 'completed' END,
                       result = ?, last_error = NULL, updated_at = ?, owner = NULL
                       WHERE event_id = ? AND attempts = ? AND state IN ('running', 'superseded'){guard}""",
@@ -469,6 +568,17 @@ def save_success(config: Config, event_id: str, attempt: int, result: dict, now:
                         issue_number=excluded.issue_number""",
                    (result.get("status"), result.get("recommendation_status"),
                     result.get("comment_action"), payload, now, event_id))
+        # 与规范性报告同事务排队。新通知已覆盖父任务时，不再投递旧内容。
+        if not event_id.startswith("validity:") and result.get("comment_action") != "skipped_closed":
+            pending = db.execute("""SELECT c.content_hash, e.repository, e.issue_number
+                                    FROM events e JOIN issue_checks c ON c.repository=e.repository
+                                    AND c.issue_number=e.issue_number WHERE e.event_id=? AND e.state='completed'
+                                    AND c.validity_context IS NOT NULL""", (event_id,)).fetchone()
+            if pending:
+                checks = dump_checks([{"kind": VALIDITY, "parameters": {"digest": pending["content_hash"]}}])
+                db.execute("""INSERT INTO events(event_id,repository,issue_number,updated_at,checks)
+                              VALUES (?,?,?,?,?) ON CONFLICT(event_id) DO NOTHING""",
+                           ("validity:" + event_id, pending["repository"], pending["issue_number"], now, checks))
     return True
 
 
@@ -656,8 +766,10 @@ def handle_delivery(config: Config, payload: dict, redelivered: bool, *, client:
                 if updated.rowcount == 0:
                     return "ack"
 
+            checks = _start_validity(db, row) if event_id.startswith("validity:") else payload.get("checks")
+
         try:
-            result = _process_issue(config, repository, number, client=client, checks=payload.get("checks"))
+            result = _process_issue(config, repository, number, client=client, checks=checks)
             if not isinstance(result, dict) or not result.get("comment_action"):
                 raise IssueProcessingError("治理程序未返回有效处理结果")
         except Exception as error:

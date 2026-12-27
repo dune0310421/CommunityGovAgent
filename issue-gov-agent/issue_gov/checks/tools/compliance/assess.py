@@ -29,9 +29,32 @@ def model_configured(agent_api_key: str, model: str, base_url: str,
     return bool((agent_api_key.strip() or agent_api_keys) and model.strip() and base_url.strip())
 
 
+def _compact(payload):
+    """合并候选字段。只有片段完整保留原文时才省去重复的正文。"""
+    if payload.get("mode") != "review":
+        return payload
+    issue = dict(payload["issue"])
+    body = issue["body"]
+    if body.strip() == "\n\n".join(s["text"] for s in issue["segments"]):
+        issue.pop("body")
+    candidates = []
+    for item in payload["templates"]:
+        programs = {f["label"]: f["program"] for f in item["text_fields"]}
+        fields = []
+        for desc, fill in zip(item["fields"], item["fill_fields"], strict=True):
+            field = {**fill, **desc}
+            if desc["label"] in programs and desc["type"] in ("input", "textarea"):
+                field["program"] = programs[desc["label"]]
+            fields.append({k: v for k, v in field.items() if v or k == "required"})
+        candidates.append({"name": item["name"], "description": item["description"],
+                           "title": item["title"], "fields": fields})
+    return {"mode": "review", "issue": issue, "current_template": payload["current_template"],
+            "program_status": payload["program_status"], "templates": candidates}
+
+
 def consult(payload: dict[str, Any], agent_api_key: str, model: str, base_url: str) -> dict[str, Any]:
     """调用模型评估一次。提示词和轮次与模板推荐分开。"""
-    data = json.dumps(payload, ensure_ascii=False)
+    data = json.dumps(_compact(payload), ensure_ascii=False, separators=(",", ":"))
     return invoke_model(
         ASSESS_PROMPT.read_text(encoding="utf-8"), data, agent_api_key, model, base_url,
         max_turns="1", purpose="内容评估")

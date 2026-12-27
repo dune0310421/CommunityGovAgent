@@ -1,14 +1,28 @@
 """把 Issue 正文切成可引用的片段。模型只能引用这里的编号。"""
 
+import re
+
 from markdown_it import MarkdownIt
+from markdown_it.rules_block import reference
 from markdown_it.token import Token
 
 _MAX_SEGMENTS = 100
 _MAX_TEXT = 4000
 
 
-def _tokens(body: str) -> list[Token]:
-    return MarkdownIt("commonmark").parse(body or "")
+def _reference(state, start, end, silent):
+    """避免把正文中重复粘贴的双语模板标题识别成 Markdown 链接定义。"""
+    pos = state.bMarks[start] + state.tShift[start]
+    line = state.src[pos:state.eMarks[start]]
+    if re.match(r"\[[A-Za-z][\w -]*\|[^\]\n]+\]:[ \t]*(?![ \t]|https?://|<)\S", line):
+        return False
+    return reference(state, start, end, silent)
+
+
+def body_tokens(body: str) -> list[Token]:
+    parser = MarkdownIt("commonmark")
+    parser.block.ruler.at("reference", _reference)
+    return parser.parse(body or "")
 
 
 def _collect(tokens: list[Token]) -> list[tuple[str, str]]:
@@ -57,7 +71,7 @@ def segment_body(body: str) -> list[dict[str, str]]:
         片段列表。每项含 id、kind 和 text。kind 为 heading、code、list 或 paragraph。
         空正文返回空列表。单个片段最多保留 4000 字，总数最多 100 个。
     """
-    pieces = [(kind, text) for kind, text in _collect(_tokens(body)) if text]
+    pieces = [(kind, text) for kind, text in _collect(body_tokens(body)) if text]
     if not pieces and (body or "").strip():
         pieces.append(("paragraph", body.strip()))
     return [{"id": f"S{number}", "kind": kind, "text": text[:_MAX_TEXT]}

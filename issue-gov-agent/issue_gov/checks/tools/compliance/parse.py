@@ -10,6 +10,7 @@ from markdown_it import MarkdownIt
 import yaml
 
 from issue_gov.checks.tools.compliance.rules import load_rules
+from issue_gov.checks.tools.compliance.segment import body_tokens
 
 class TemplateLoader(yaml.SafeLoader):
     """保留 Yes/No/On/Off 等选项文字，仅将 true/false 当作布尔值。"""
@@ -115,7 +116,7 @@ def _sections(
         忽略空白后的章节标题到填写内容的映射；同名章节合并，子节内容计入父节。
     """
     # 将正文解析为「章节标题 → 填写内容」，代码块和引用中的标题不算章节。
-    tokens = MarkdownIt("commonmark").parse(body)
+    tokens = body_tokens(body)
     headings = [
         (i, int(token.tag[1:]), _section_key(tokens[i + 1].content) if normalize_hints
          else "".join(_label(tokens[i + 1].content).split()))

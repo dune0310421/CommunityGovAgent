@@ -209,8 +209,9 @@ def create_app(config: Config | None = None) -> Flask:
                 if added:
                     previous = db.execute("""SELECT attempts, next_attempt FROM events
                                              WHERE repository = ? AND issue_number = ?
+                                               AND event_id NOT LIKE ?
                                                AND state IN ('queued', 'dispatching')""",
-                                          (repository, number)).fetchone()
+                                          (repository, number, 'validity:%')).fetchone()
                     # 保留旧请求的编号、结果和错误，仅结束其调度；新通知另存一条记录。
                     db.execute("""UPDATE events SET state='superseded'
                                   WHERE repository = ? AND issue_number = ?

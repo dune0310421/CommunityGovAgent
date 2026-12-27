@@ -8,6 +8,7 @@ from typing import Any
 import yaml
 
 from common.errors import ProcessingError
+from issue_gov.checks.tools.compliance.fill import checked_fill
 from issue_gov.checks.base import COMPLIANCE, is_default_checks
 import issue_gov.checks.tools.compliance.assess as compliance_assess
 import issue_gov.checks.tools.compliance.check as compliance_check
@@ -38,7 +39,8 @@ def should_publish_comment(summary: dict, *, previously_commented: bool = False)
 
 
 def _call_model(operation, agent_api_key: str, model: str, base_url: str,
-                agent_api_keys: tuple[str, ...] | None, retries: int, interval: float):
+                agent_api_keys: tuple[str, ...] | None, retries: int, interval: float, *,
+                purpose: str = "模板推荐", wait=None):
     """调用模型。未提供密钥列表时只调用一次；提供时按密钥轮换。
 
     operation 接收当前密钥、模型名和接口地址。鉴权失败立即换下一个密钥。
@@ -47,6 +49,7 @@ def _call_model(operation, agent_api_key: str, model: str, base_url: str,
     """
     if not agent_api_keys:
         return operation(agent_api_key, model, base_url)
+    wait = wait or time.sleep
     last: ProcessingError | None = None
     invalid_attempts = 0
     for index, key in enumerate(agent_api_keys, start=1):
@@ -61,14 +64,16 @@ def _call_model(operation, agent_api_key: str, model: str, base_url: str,
                 if exc.failure == "invalid_output":
                     invalid_attempts += 1
                     if invalid_attempts > retries:
+                        if purpose != "模板推荐":
+                            raise ProcessingError(f"{purpose}返回格式无效", failure="invalid_output") from None
                         raise ProcessingError(
                             "模型未返回有效的推荐结果，未能完成模板推荐", retryable=True) from None
-                    time.sleep(interval)
+                    wait(interval)
                     continue
                 if exc.failure == "auth":
                     break
                 if attempt < retries:
-                    time.sleep(interval)
+                    wait(interval)
                     attempt += 1
                     continue
                 break
@@ -215,7 +220,7 @@ def analyze_issue(
         raise ProcessingError("模型未返回有效的评估结果，未能完成内容评估。", failure="invalid_output")
     kind = decision["comment_kind"]
     if kind == "template":
-        decision["comment_parts"]["template_fill"] = raw.get("template_fill")
+        decision["comment_parts"]["template_fill"] = checked_fill(raw.get("template_fill"), title, body)
     passed_notice = decision["label_verdict"] == "passed" and kind in {"pass", "none"}
     publish_comment = (passed_notice and previously_commented) or kind in {
         "template", "insufficient", "issues", "conflict"}

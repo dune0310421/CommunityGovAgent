@@ -4,12 +4,11 @@ from dataclasses import replace
 import json
 import sqlite3
 from pathlib import Path
-import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 import yaml
-import issue_gov  # 把仓库根目录放进导入路径，后续才能导入 common
+import issue_gov  # noqa: F401  把仓库根目录放进导入路径，后续才能导入 common
 import common.atomgit as atomgit
 from common.errors import IssueProcessingError
 import issue_gov.worker as worker
@@ -111,6 +110,72 @@ class WorkerTests(unittest.TestCase):
         row = receiver.queue_snapshot(self.config)["recent"][0]
         self.assertEqual(row["state"], "completed")
         self.assertEqual(json.loads(row["result"])["comment_action"], "suppressed")
+
+    def test_validity_model_calls_survive_redelivery(self):
+        checks = [{"kind": "validity", "parameters": {"digest": "same"}}]
+        with receiver.connect(self.config) as db:
+            db.execute("""INSERT INTO events(event_id, repository, issue_number, updated_at, attempts, state, checks)
+                          VALUES ('validity:x', 'example/repo', 12, 0, 1, 'running', ?)""", (json.dumps(checks),))
+
+        def claim():
+            with receiver.connect(self.config) as db:
+                row = db.execute("SELECT * FROM events WHERE event_id='validity:x'").fetchone()
+                params = worker._start_validity(db, row)[0]["parameters"]
+            return worker._validity_budget(self.config, params)
+
+        first = claim()
+        first["reserve"](1, False)
+        with self.assertRaises(IssueProcessingError):
+            first["reserve"](1, False)
+        first["reserve"](2, True)
+        recovered = claim()
+        self.assertEqual(recovered["calls"], 2)
+        self.assertTrue(recovered["retried"])
+
+    def test_validity_comment_after_pass_and_retry(self):
+        issue = {**ISSUE, "created_at": "2026-01-01T00:00:00Z"}
+        client = atomgit.AtomGit(self.config.token, request_interval=0)
+        verification = {"verdict": "valid", "reason": "需要确认文档版本", "reproduction": "needs_info",
+                        "modules": [], "impact": "", "action": {"type": "request_info", "content": "请提供脱敏样例"}}
+        with receiver.connect(self.config) as db:
+            db.execute("""INSERT INTO events(event_id, repository, issue_number, updated_at, attempts)
+                          VALUES ('parent', 'example/repo', 12, 0, 3)""")
+        with patch.object(worker, "repository_profile", return_value={"image": "local"}), \
+                patch("issue_gov.checks.tools.validity.run.classify", return_value={"type": "documentation", "reason": "文档"}), \
+                patch("issue_gov.checks.tools.validity.run.verify_document",
+                      return_value=verification) as verify, \
+                patch.object(client, "request", side_effect=self.replay(self.responses(issue)[:-1] + [issue] * 5)), \
+                patch.object(client, "create_comment", side_effect=IssueProcessingError("超时")) as create, \
+                patch.object(client, "has_comment", return_value=True):
+            self.assertTrue(worker.process_one(self.config, now=10, client=client))
+            verify.assert_not_called()
+            self.assertTrue(worker.process_one(self.config, now=11, client=client))
+            with receiver.connect(self.config) as db:
+                parent = db.execute("SELECT * FROM events WHERE event_id='parent'").fetchone()
+                child = db.execute("SELECT * FROM events WHERE event_id='validity:parent'").fetchone()
+                self.assertEqual((parent["state"], parent["attempts"]), ("completed", 4))
+                self.assertEqual(json.loads(parent["result"])["label"], "issue-check-passed")
+                self.assertEqual((child["state"], child["attempts"], child["next_attempt"]), ("queued", 1, 16))
+                self.assertEqual(db.execute("SELECT count(*) FROM reports").fetchone()[0], 1)
+            self.assertFalse(worker.process_one(self.config, now=15, client=client))
+            self.assertTrue(worker.process_one(self.config, now=16, client=client))
+            self.assertFalse(worker.process_one(self.config, now=21, client=client))
+            with receiver.connect(self.config) as db:
+                child = db.execute("SELECT * FROM events WHERE event_id='validity:parent'").fetchone()
+                self.assertEqual((child["state"], child["attempts"]), ("completed", 2))
+                self.assertEqual(db.execute("SELECT count(*) FROM reports").fetchone()[0], 2)
+                result = json.loads(child["result"])
+        verify.assert_called_once()
+        self.assertEqual(verify.call_args.args[0]["created_at"], issue["created_at"])
+        create.assert_called_once()
+        body = create.call_args.args[2]
+        self.assertIn("有效（文档）", body)
+        self.assertNotIn("初判", body)
+        self.assertIn("请提供脱敏样例", body)
+        self.assertEqual(result["validity"], verification)
+        self.assertNotIn("evidence", result["validity"])
+        self.assertEqual(result["comment_action"], "recovered")
+        self.assertEqual(result["label_action"], "skipped")
 
     def test_process_issue_uses_one_analysis_entry_and_preserves_summary(self):
         """Worker 只调用一次分析入口，并原样发布评论、转交结果摘要。
@@ -361,7 +426,7 @@ class WorkerTests(unittest.TestCase):
         self.assertTrue(all(c.args[0] == "GET" or "/labels" in c.args[1] for c in api.call_args_list))
         with receiver.connect(config) as db:
             records = {row["repository"]: dict(row) for row in db.execute("SELECT * FROM maintainer_suggestions")}
-        for repository, expected in zip(repositories, (("alice", "bob"), ("carol",), ())):
+        for repository, expected in zip(repositories, (("alice", "bob"), ("carol",), ()), strict=True):
             self.assertEqual(json.loads(records[repository]["mtr"]), list(expected))
             self.assertIn("建议新增成员申请模板", records[repository]["suggestion"])
 

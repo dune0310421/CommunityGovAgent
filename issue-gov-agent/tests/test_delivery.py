@@ -5,12 +5,11 @@ from copy import deepcopy
 from pathlib import Path
 import json
 import sqlite3
-import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 
-import issue_gov  # 把仓库根目录放进导入路径，后续才能导入 common
+import issue_gov  # noqa: F401  # 把仓库根目录放进导入路径，后续才能导入 common
 import common.atomgit as atomgit
 import issue_gov.receiver as receiver
 import issue_gov.worker as worker
@@ -106,6 +105,85 @@ class DeliveryTests(unittest.TestCase):
         self.assertEqual(len(self.comments), 1)
         self.assertEqual(len(self.rows()), 3)
         self.assertEqual([row['state'] for row in self.rows()], ['superseded', 'superseded', 'completed'])
+
+    def test_validity_retry_budget_does_not_follow_new_edit(self):
+        self.analysis.return_value["summary"] = {"status": "pass"}
+        with patch.object(worker, "repository_profile", return_value={}), \
+                patch.object(worker, "run_validity", side_effect=IssueProcessingError("超时")):
+            self.post("first")
+            self.process()
+            self.process(101)
+            self.assertEqual(self.rows()[-1]["attempts"], 1)
+            self.issue["body"] = "补充触发条件"
+            self.post("second")
+            self.assertEqual(self.rows()[-2]["state"], "superseded")
+            self.assertEqual(self.rows()[-1]["attempts"], 0)
+            self.assertTrue(self.process(102))
+            self.assertEqual(self.analysis.call_count, 2)
+            self.assertEqual(self.rows()[-2]["attempts"], 1)
+            self.assertEqual(self.rows()[-1]["attempts"], 0)
+
+    def test_expired_validity_skips_classification_and_comment(self):
+        self.analysis.return_value["summary"] = {"status": "pass"}
+        with patch.object(worker, "repository_profile", return_value={}), \
+                patch("issue_gov.checks.tools.validity.run.classify") as model:
+            self.post("first")
+            self.process()
+            with patch("issue_gov.checks.tools.validity.run.time", return_value=10**11):
+                self.process(101)
+        model.assert_not_called()
+        row = self.rows()[-1]
+        self.assertEqual(row["state"], "completed")
+        result = json.loads(row["result"])
+        self.assertEqual(result["status"], "blocked")
+        self.assertEqual(result["comment_action"], "suppressed")
+        self.assertEqual(len(self.comments), 1)
+        self.assertNotIn("有效性分析", self.comments[0]["body"])
+
+    def test_only_classification_retains_compliance_comment(self):
+        self.analysis.return_value["summary"] = {"status": "pass"}
+        classification = {"type": "bug", "reason": "报告程序异常"}
+        with patch.object(worker, "repository_profile", return_value={}), \
+                patch("issue_gov.checks.tools.validity.run.classify", return_value=classification), \
+                patch("issue_gov.checks.tools.validity.run.verify_document", side_effect=AssertionError):
+            self.post("first")
+            self.process()
+            self.process(101)
+        result = json.loads(self.rows()[-1]["result"])
+        self.assertEqual(result["validity"], classification)
+        self.assertEqual(result["comment_action"], "suppressed")
+        self.assertEqual(len(self.comments), 1)
+        self.assertNotIn("有效性分析", self.comments[0]["body"])
+
+    def test_validity_dead_letter_preserves_compliance_and_can_retry(self):
+        self.analysis.return_value["summary"] = {"status": "pass", "assessment": {"template": "缺陷",
+                                                                                "template_fit": "correct"}}
+        failure = IssueProcessingError("密钥耗尽", retryable=False, keys_exhausted=True)
+        with patch.object(worker, "repository_profile", return_value={}), \
+                patch("issue_gov.checks.tools.validity.run.classify", return_value={"type": "documentation", "reason": "文档"}) as classify, \
+                patch("issue_gov.checks.tools.validity.run.verify_document", side_effect=[
+                    failure, {"verdict": "invalid", "reason": "符合约定", "reproduction": "not_required",
+                              "modules": [], "impact": "", "action": {"type": "comment", "content": "符合约定"}}]):
+            self.post("first")
+            parent = self.rows()[0]["event_id"]
+            child = "validity:" + parent
+            def deliver(event_id):
+                return worker.handle_delivery(self.config, {"event_id": event_id}, False, client=self.client)
+
+            self.assertEqual(deliver(parent), "ack")
+            self.assertEqual(deliver(child), "nack")
+            self.assertEqual([r["state"] for r in self.rows()], ["completed", "failed"])
+            self.assertEqual([r["dead_lettered"] for r in self.rows()], [0, 1])
+            self.assertIn("expires_at", json.loads(self.rows()[-1]["checks"])[0]["parameters"])
+            self.assertEqual(worker.retry_failed(self.config), 1)
+            self.assertNotIn("expires_at", json.loads(self.rows()[-1]["checks"])[0]["parameters"])
+            self.assertEqual(deliver(child), "ack")
+            self.assertEqual(classify.call_args.kwargs["assessment"]["template"], "缺陷")
+            self.assertEqual([r["state"] for r in self.rows()], ["completed", "completed"])
+            self.analysis.assert_called_once()
+            self.assertEqual(len(self.comments), 1)
+            self.assertIn("检查结果", self.comments[0]["body"])
+            self.assertIn("符合约定", self.comments[0]["body"])
 
     def test_different_issues_are_not_merged(self):
         self.post('one', 12)

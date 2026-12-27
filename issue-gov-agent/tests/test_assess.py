@@ -488,6 +488,16 @@ class DecideReviewTests(unittest.TestCase):
 
 
 class SegmentTests(unittest.TestCase):
+    def test_bilingual_title_pasted_into_field_survives_markdown_parsing(self):
+        from issue_gov.checks.tools.compliance.parse import _sections
+
+        answer = "[Question|问题咨询]: conv/forward中没有内核，需要单独提交吗？"
+        body = "### 问题描述\n\n" + answer + "\n\n[ref]: https://example.org"
+        self.assertEqual(_sections(body)["问题描述"], answer)
+        self.assertEqual([s["text"] for s in segment_body(body)], ["问题描述", answer])
+        self.assertEqual(segment_body("正文\n\n[API|说明]: https://example.org")[0]["text"], "正文")
+        self.assertEqual(len(segment_body("正文\n\n[API|说明]: https://example.org")), 1)
+
     def test_nested_list_items_merge_into_one_segment(self):
         segments = segment_body("### 复现步骤\n1. 打开\n2. 登录\n   - 输入账号\n3. 白屏\n\n### 期望\n正常")
         self.assertEqual([s["kind"] for s in segments], ["heading", "list", "heading", "paragraph"])

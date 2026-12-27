@@ -2,11 +2,11 @@
 import json
 import os
 from pathlib import Path
-import sys
 import unittest
 import yaml
 from unittest.mock import patch
 import issue_gov.checks.tools.compliance.check as compliance_check
+from issue_gov.checks.tools.compliance import assess as compliance_assess, fill as compliance_fill
 import issue_gov.checks.tools.compliance.comment as compliance_comment
 import issue_gov.checks.tools.compliance.parse as compliance_parse
 import issue_gov.checks.tools.compliance.recommend as compliance_recommend
@@ -19,6 +19,23 @@ TEMPLATE = {"name": "缺陷反馈", "title": "[Bug] ", "body": [
 
 SUGGESTION = {"status": "recommended", "template": "缺陷反馈", "reason": "运行失败",
               "maintainer": None}
+
+class ComplianceInputTests(unittest.TestCase):
+    def test_link_must_come_from_original(self):
+        raw = {"fields": [{"content": "![图](https://img.example.org/a.png)"}]}
+        self.assertIsNone(compliance_fill.checked_fill(raw, "", "https://img.example.org/b.png"))
+        self.assertEqual(raw, compliance_fill.checked_fill(raw, "", raw["fields"][0]["content"]))
+
+    @patch.object(compliance_assess, "invoke_model")
+    def test_compact_request_preserves_nonredundant_text(self, invoke):
+        for body in ("hello", "long" * 3000, "[link][id]\n\n[id]: https://example.org"):
+            payload = compliance_assess.review_payload("标题", body, [], {"status": "no_match", "checks": []})
+            compliance_assess.consult(payload, "k", "m", "u")
+            issue = json.loads(invoke.call_args.args[1])["issue"]
+            self.assertNotIn("quick", invoke.call_args.kwargs)
+            self.assertEqual("body" in issue, body != "hello")
+            self.assertEqual(payload["issue"]["body"], body)
+
 
 class ComplianceTests(unittest.TestCase):
     def test_title_prefix_trailing_whitespace_is_optional(self):
@@ -124,6 +141,8 @@ class ComplianceTests(unittest.TestCase):
         self.assertEqual(result, {"status": "recommended", **suggestion})
         command = popen.call_args.args[0]
         env = popen.call_args.kwargs["env"]
+        self.assertNotIn("--effort", command)
+        self.assertNotIn("MAX_THINKING_TOKENS", env)
         self.assertEqual(command[command.index("--model") + 1], "custom-model")
         self.assertEqual(env["ANTHROPIC_BASE_URL"], "https://models.example/anthropic")
         self.assertEqual(env["ANTHROPIC_AUTH_TOKEN"], "agent-key")
@@ -869,8 +888,8 @@ body:
         for body in ('', '### 确认项\n- [ ] ' + selected, '### 确认项\n- [x] 可选项'):
             with self.subTest(body=body):
                 self.assertEqual(compliance_check.check_issue('[Check] test', body, [template])['status'], 'partial_match')
-        for selected in (selected, '已阅读 说明 和 协议'):
-            self.assertEqual(compliance_check.check_issue('[Check] test', '### **确认项**\n- [X] ' + selected,
+        for option in (selected, '已阅读 说明 和 协议'):
+            self.assertEqual(compliance_check.check_issue('[Check] test', '### **确认项**\n- [X] ' + option,
                                                 [template])['status'], 'pass')
 
     def test_code_quotes_other_sections_and_plain_text_cannot_fake_checkboxes(self):

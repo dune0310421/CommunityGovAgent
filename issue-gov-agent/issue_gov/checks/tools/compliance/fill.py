@@ -9,6 +9,20 @@ from issue_gov.checks.tools.compliance.parse import _fields, _label
 from issue_gov.checks.tools.compliance.rules import load_rules
 
 
+def checked_fill(raw: Any, title: str, body: str):
+    """拒绝带有新增或被改写链接的回填内容，仍可显示原始模板。"""
+    if not isinstance(raw, dict) or not isinstance(raw.get("fields"), list):
+        return None
+    source = title + "\n" + body
+    texts = [raw.get("title"), raw.get("remainder")]
+    texts.extend(item.get("content") for item in raw["fields"] if isinstance(item, dict))
+    url = r"""https?://[^\s<>"')\x60]+"""
+    links = set(re.findall(url, source))
+    if any(link not in links for s in texts if isinstance(s, str) for link in re.findall(url, s)):
+        return None
+    return raw
+
+
 def fill_fields(template: dict[str, Any]) -> list[dict[str, Any]]:
     """用稳定编号区分同名字段，顺序与模板的填写章节一致。"""
     return [{"id": f"F{index}", "label": field["attributes"]["label"], "type": field["type"],
