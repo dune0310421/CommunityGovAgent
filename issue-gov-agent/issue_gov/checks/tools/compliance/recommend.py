@@ -15,6 +15,8 @@ from issue_gov.checks.tools.compliance.parse import _fields
 from issue_gov.checks.tools.compliance.rules import RECOMMEND_PROMPT
 
 LLM_TIMEOUT = 120
+LLM_EFFORT = "medium"
+_EFFORT_LEVELS = frozenset({"low", "medium", "high"})
 _AUTH_MARKERS = (
     "authentication_error",
     "authentication error",
@@ -57,8 +59,11 @@ def run_claude(system_prompt, payload, agent_api_key, model, base_url, *, purpos
             "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
             "DISABLE_AUTOUPDATER": "1",
         })
+        effort = os.environ.get("LLM_EFFORT", "").strip().lower()
+        if effort not in _EFFORT_LEVELS:
+            effort = LLM_EFFORT
         command = ["claude", "-p", "--model", model.strip(), "--no-session-persistence",
-                   "--max-turns", max_turns, "--system-prompt", system_prompt, *options]
+                   "--max-turns", max_turns, "--effort", effort, "--system-prompt", system_prompt, *options]
         with tempfile.TemporaryDirectory(prefix="issue-gov-") as directory:
             env.update(HOME=directory, CLAUDE_CONFIG_DIR=str(Path(directory) / ".claude"),
                        ANTHROPIC_DEFAULT_HAIKU_MODEL=model.strip())
